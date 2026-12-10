@@ -268,6 +268,17 @@ class MelhorEnvioClient:
         demais operações usam. Fica no carrinho 7 dias; sem pagamento, some."""
         return self._request_json("POST", "/api/v2/me/cart", payload=payload)
 
+    def cart(self):
+        """Etiquetas no carrinho, ainda sem pagamento."""
+        dados = self._request_json("GET", "/api/v2/me/cart")
+        if isinstance(dados, dict):
+            dados = dados.get("data") or []
+        return dados if isinstance(dados, list) else []
+
+    def remove_from_cart(self, order_id):
+        """Tira do carrinho uma etiqueta que não foi paga."""
+        return self._request_json("DELETE", "/api/v2/me/cart/%s" % order_id)
+
     def checkout(self, order_ids):
         """Paga as etiquetas com o saldo da carteira."""
         return self._request_json("POST", "/api/v2/me/shipment/checkout",

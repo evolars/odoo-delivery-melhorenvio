@@ -549,14 +549,22 @@ class DeliveryCarrier(models.Model):
             pacotes = self._melhor_envio_picking_packages(picking)
             servico = self._melhor_envio_rate_picking(client, picking, pacotes, valor)
             parcela = valor / len(pacotes)
-            ids = []
-            for pacote in pacotes:
-                pedido = client.add_to_cart(self._melhor_envio_cart_payload(
-                    picking, pacote, servico, nfe, produtos, parcela))
-                ids.append(pedido["id"])
+            if nfe:
+                self._melhor_envio_clear_cart(client, nfe["key"])
+            ids, pagando = [], False
             try:
+                for pacote in pacotes:
+                    pedido = client.add_to_cart(self._melhor_envio_cart_payload(
+                        picking, pacote, servico, nfe, produtos, parcela))
+                    ids.append(pedido["id"])
+                pagando = True
                 client.checkout(ids)
             except MelhorEnvioError as error:
+                # Sem pagamento, nada pode ficar no carrinho: a mesma nota no
+                # carrinho faz o Melhor Envio recusar a próxima tentativa.
+                self._melhor_envio_remove_from_cart(client, ids)
+                if not pagando:
+                    raise
                 raise MelhorEnvioError(_(
                     "O Melhor Envio não aceitou o pagamento da etiqueta: %s Confira o saldo "
                     "da carteira no painel do Melhor Envio.", str(error),
@@ -565,6 +573,28 @@ class DeliveryCarrier(models.Model):
             picking.melhor_envio_order_ids = ",".join(ids)
             resultado.append(self._melhor_envio_finish(client, picking))
         return resultado
+
+    def _melhor_envio_clear_cart(self, client, chave):
+        """Tira do carrinho as etiquetas não pagas desta nota, que sobraram de
+        uma tentativa anterior (ex.: saldo insuficiente antes desta correção)."""
+        try:
+            itens = client.cart()
+        except MelhorEnvioError as error:
+            _logger.warning("Melhor Envio: não consegui ler o carrinho: %s", error)
+            return
+        presos = [item.get("id") for item in itens
+                  if isinstance(item, dict) and item.get("id")
+                  and item.get("status") == "pending"
+                  and digits((item.get("invoice") or {}).get("key") or "") == chave]
+        self._melhor_envio_remove_from_cart(client, presos)
+
+    def _melhor_envio_remove_from_cart(self, client, ids):
+        for order_id in ids:
+            try:
+                client.remove_from_cart(order_id)
+            except MelhorEnvioError as error:
+                _logger.warning("Melhor Envio: não consegui tirar %s do carrinho: %s",
+                                order_id, error)
 
     def _melhor_envio_finish(self, client, picking):
         """Gera a etiqueta paga, pega o rastreio e anexa o PDF. Não estoura:

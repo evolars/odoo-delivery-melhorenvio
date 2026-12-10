@@ -348,8 +348,9 @@ class FakeApi:
     """O Melhor Envio inteiro, por rota. Guarda as chamadas para conferir."""
 
     def __init__(self, checkout_status=200, generate_ok=True, tracking=None,
-                 cancellable=True, bairro="Bela Vista"):
+                 cancellable=True, bairro="Bela Vista", carrinho=None):
         self.calls = []
+        self.carrinho = list(carrinho or [])
         self.checkout_status = checkout_status
         self.generate_ok = generate_ok
         self.status = {ORDER_ID: dict({"id": ORDER_ID, "status": "released"}, **(tracking or {}))}
@@ -361,6 +362,11 @@ class FakeApi:
         self.calls.append((method, caminho, json))
         if caminho == "/api/v2/me/shipment/calculate":
             return FakeResponse(payload=QUOTE)
+        if caminho == "/api/v2/me/cart" and method == "GET":
+            return FakeResponse(payload={"data": self.carrinho})
+        if caminho.startswith("/api/v2/me/cart/") and method == "DELETE":
+            self.carrinho = [i for i in self.carrinho if i["id"] != caminho.rsplit("/", 1)[1]]
+            return FakeResponse(payload={})
         if caminho == "/api/v2/me/cart":
             return FakeResponse(201, {"id": ORDER_ID, "protocol": "ORD-1", "status": "pending"})
         if caminho == "/api/v2/me/shipment/checkout":
@@ -397,7 +403,8 @@ class FakeApi:
         return [caminho for _metodo, caminho, _corpo in self.calls]
 
     def body(self, caminho):
-        return next(corpo for _metodo, rota, corpo in self.calls if rota == caminho)
+        return next(corpo for metodo, rota, corpo in self.calls
+                    if rota == caminho and metodo != "GET")
 
 
 @tagged("post_install", "-at_install", "delivery_melhor_envio")
@@ -492,6 +499,28 @@ class TestMelhorEnvioShipping(MelhorEnvioCarrierCase):
             self._ship(picking, FakeApi(checkout_status=422))
         self.assertIn("saldo", str(caught.exception))
         self.assertFalse(picking.melhor_envio_order_ids)
+
+    def test_payment_refused_leaves_nothing_in_the_cart(self):
+        """Sem saldo, a etiqueta sai do carrinho: senão a nota fica presa nele
+        e a próxima tentativa é recusada como chave de NF-e duplicada."""
+        picking = self._picking()
+        api = FakeApi(checkout_status=422)
+        with self.assertRaises(MelhorEnvioError):
+            self._ship(picking, api)
+        self.assertIn(("DELETE", "/api/v2/me/cart/%s" % ORDER_ID, None), api.calls)
+
+    def test_stuck_cart_item_of_the_same_invoice_is_removed(self):
+        chave = "42261266903932000152550010000001161030337725"
+        preso = {"id": "preso-1", "status": "pending", "invoice": {"key": chave}}
+        outra = {"id": "outra-1", "status": "pending", "invoice": {"key": "1" * 44}}
+        picking = self._picking()
+        api = FakeApi(carrinho=[preso, outra])
+        carrier_cls = type(self.carrier)
+        with patch.object(carrier_cls, "_melhor_envio_nfe", return_value={"key": chave, "move": self.env["account.move"]}), \
+                patch.object(carrier_cls, "_melhor_envio_cart_payload", return_value={}):
+            self._ship(picking, api)
+        self.assertEqual([i["id"] for i in api.carrinho], ["outra-1"])
+        self.assertIn("/api/v2/me/shipment/checkout", api.paths())
 
     def test_failure_after_payment_does_not_raise(self):
         """Pago e não gerado: aviso na entrega e o botão termina depois."""
